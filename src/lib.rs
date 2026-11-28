@@ -10,11 +10,14 @@ pub mod hls;
 pub mod http_client;
 pub mod identity;
 pub mod jce;
+pub mod jce_gate;
+pub mod jce_identity;
 pub mod meta;
 pub mod protocol;
 pub mod resolver;
 pub mod server;
 pub mod state;
+pub mod timeline;
 pub mod util;
 
 pub use state::Cli;

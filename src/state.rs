@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -12,7 +11,7 @@ use crate::http_client::HttpClient;
 use crate::identity::Identity;
 
 #[derive(Clone, Debug, clap::Parser)]
-#[command(name = "yspl", version, about = "央视频全频道直播代理（yspl v0.1.0）")]
+#[command(name = "yspl", version, about = "央视频全频道直播代理（ysp-live 20261127）")]
 pub struct Cli {
 
     #[arg(default_value_t = 8767)]
@@ -92,7 +91,7 @@ impl EngineArgs {
             http_queue_limit: 1000,
             identity_reset_error_threshold: 0,
             identity_reset_cooldown: 300.0,
-            refresh_interval: 0.2,
+            refresh_interval: 1.0,
             control_step_jitter_min_ms: 0,
             control_step_jitter_max_ms: 0,
             heartbeat_interval: 30.0,
@@ -423,14 +422,26 @@ pub struct Channel {
     pub last_ok: f64,
     pub mode: String,
     pub last_pdt: String,
+    /// Python 20261125：JCE 播放列表 URL 复用缓存 + 软/硬过期
+    pub jce_m3u8_url: String,
+    pub jce_url_soft_expire: f64,
+    pub jce_url_hard_expire: f64,
+    /// Python 20261125：客户端断连感知（RAII 计数，等价于 active_sockets）
+    pub active_clients: usize,
+    pub had_client: bool,
+    pub last_client_left_at: f64,
     pub bk_urls: Vec<String>,
     pub bk_urls_time: f64,
     pub bk_playlist: String,
     pub starting: bool,
     pub last_built_playlist: String,
     pub last_built_time: f64,
+    /// Python 20261125：最近一次构建播放列表的来源（bk/jce/device/engine）
+    pub last_built_source: String,
     pub last_m3u8_source: String,
     pub thread_alive: bool,
+    /// Python 20261125：跨源切换时间轴
+    pub timeline: crate::timeline::LiveTimeline,
 }
 
 impl Channel {
@@ -440,65 +451,49 @@ impl Channel {
             slug: slug.to_string(), name: name.to_string(), sid: sid.to_string(),
             pid: pid.to_string(), defn: defn.to_string(),
             segments: HashMap::new(), order: VecDeque::new(),
-            seen_keys: VecDeque::with_capacity(crate::constants::MAX_SEGS * 2),
+            seen_keys: VecDeque::with_capacity(crate::constants::SEEN_KEYS_MAX),
             seq: 0, last_access: 0.0, last_error: String::new(), last_ok: 0.0,
-            mode, last_pdt: String::new(), bk_urls: Vec::new(), bk_urls_time: 0.0,
+            mode: mode.clone(), last_pdt: String::new(),
+            jce_m3u8_url: String::new(), jce_url_soft_expire: 0.0, jce_url_hard_expire: 0.0,
+            active_clients: 0, had_client: false, last_client_left_at: 0.0,
+            bk_urls: Vec::new(), bk_urls_time: 0.0,
             bk_playlist: String::new(), starting: false, last_built_playlist: String::new(),
-            last_built_time: 0.0, last_m3u8_source: String::new(), thread_alive: false,
+            last_built_time: 0.0, last_built_source: mode.clone(),
+            last_m3u8_source: String::new(), thread_alive: false,
+            timeline: crate::timeline::LiveTimeline::default(),
         }
+    }
+
+    /// 对齐 Python `Channel.register_client`：RAII guard 在 Drop 时调用 unregister。
+    pub fn register_client(&mut self) {
+        self.active_clients += 1;
+        self.had_client = true;
+    }
+
+    pub fn unregister_client(&mut self) {
+        self.active_clients = self.active_clients.saturating_sub(1);
+        if self.active_clients == 0 {
+            self.last_client_left_at = crate::util::mono_now();
+        }
+    }
+
+    /// 对齐 Python `Channel.has_live_client`：从未有过客户端时视为在线，
+    /// 有过客户端但都已离开时给 0.35s 宽限期。
+    pub fn has_live_client(&self, grace_sec: f64) -> bool {
+        if !self.had_client {
+            return true;
+        }
+        if self.active_clients > 0 {
+            return true;
+        }
+        if self.last_client_left_at <= 0.0 {
+            return false;
+        }
+        crate::util::mono_now() - self.last_client_left_at < grace_sec
     }
 }
 
 pub type SharedChannel = Arc<Mutex<Channel>>;
-
-pub struct HighLocks {
-    inner: Mutex<HashMap<String, (String, f64)>>,
-    start: Instant,
-    timeout: f64,
-}
-
-impl Default for HighLocks {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HighLocks {
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-            start: Instant::now(),
-            timeout: crate::constants::high_lock_timeout(),
-        }
-    }
-
-    pub fn check_and_update(&self, channel: &str, client_ip: &str) -> bool {
-        let channel = crate::util::normalize_channel(channel);
-        let client_ip = client_ip.trim();
-        if channel.is_empty() || client_ip.is_empty() {
-            return false;
-        }
-        let now = self.start.elapsed().as_secs_f64();
-        let mut locks = self.inner.lock();
-        match locks.get(&channel).cloned() {
-            None => {
-                crate::util::log(format!("[{channel}] 高码率通道已由 {client_ip} 独占"), 0.0);
-                locks.insert(channel, (client_ip.to_string(), now));
-                true
-            }
-            Some((owner, last_seen)) if now - last_seen >= self.timeout => {
-                crate::util::log(format!("[{channel}] 原高码率锁超时释放，新设备 {client_ip} 接管"), 0.0);
-                locks.insert(channel, (client_ip.to_string(), now));
-                true
-            }
-            Some((owner, _)) if owner == client_ip => {
-                locks.insert(channel, (owner, now));
-                true
-            }
-            _ => false,
-        }
-    }
-}
 
 pub struct AppState {
     pub cli: crate::Cli,
@@ -507,7 +502,6 @@ pub struct AppState {
     pub directory: crate::channels::ChannelDirectory,
     pub channel_map: RwLock<HashMap<String, SharedChannel>>,
     pub ts_cache: TsSegmentCache,
-    pub high_locks: HighLocks,
     pub resolver_ready: AtomicBool,
     pub server_start_time: f64,
     pub engine_port: u16,
@@ -516,7 +510,6 @@ pub struct AppState {
 
     pub inflight_events: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 
-    pub prefetch_events: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub flow_limiter: crate::hls::ApiFlowLimiter,
     pub engine_proxy_suffixes: Vec<&'static str>,
 }
@@ -551,14 +544,12 @@ impl AppState {
             directory,
             channel_map: RwLock::new(channel_map),
             ts_cache: TsSegmentCache::new(cli.cache_mb.max(0) as usize, 180.0),
-            high_locks: HighLocks::new(),
             resolver_ready: AtomicBool::new(false),
             server_start_time: crate::util::now_f64(),
             engine_port: cli.engine_port,
             active_backend,
             resolver: RwLock::new(None),
             inflight_events: Mutex::new(HashMap::new()),
-            prefetch_events: Mutex::new(HashMap::new()),
             flow_limiter: crate::hls::ApiFlowLimiter::new(700, 250),
             engine_proxy_suffixes: crate::channels_data::ALLOWED_ENGINE_PROXY_SUFFIXES.to_vec(),
         }
@@ -602,10 +593,16 @@ mod tests {
     }
 
     #[test]
-    fn high_lock_same_ip_renews() {
-        let l = HighLocks::new();
-        assert!(l.check_and_update("cctv1", "1.2.3.4"));
-        assert!(l.check_and_update("cctv1", "1.2.3.4"));
-        assert!(!l.check_and_update("cctv1", "5.6.7.8"));
+    fn client_tracking_and_grace() {
+        let mut ch = Channel::new("cctv1", "CCTV-1", "1", "2", "fhd");
+        // 从未有客户端 → 视为在线
+        assert!(ch.has_live_client(0.35));
+        ch.register_client();
+        assert!(ch.has_live_client(0.35));
+        ch.unregister_client();
+        // 刚离开 → 0.35s 宽限期内仍在线
+        assert!(ch.has_live_client(0.35));
+        ch.last_client_left_at = crate::util::mono_now() - 1.0;
+        assert!(!ch.has_live_client(0.35));
     }
 }

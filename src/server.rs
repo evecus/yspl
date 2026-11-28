@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{Request, State};
 use axum::http::{header::HeaderValue, StatusCode};
 use axum::response::Response;
@@ -14,8 +13,8 @@ use crate::constants::*;
 use crate::error::YsptpError;
 use crate::hls;
 use crate::identity::playback_request_headers;
-use crate::state::AppState;
-use crate::util::{header_value_clean, log, now_f64};
+use crate::state::{AppState, SharedChannel};
+use crate::util::{header_value_clean, log, mono_now, now_f64};
 
 fn hv(v: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&header_value_clean(v)).ok()
@@ -75,14 +74,13 @@ pub async fn serve(app: Arc<AppState>) -> Result<(), Box<dyn std::error::Error +
     let addr: SocketAddr = format!("{}:{}", app.cli.bind, app.cli.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     log(format!("[系统] HTTP 服务已监听 {addr}"), 0.0);
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(listener, router.into_make_service()).await?;
     Ok(())
 }
 
 #[axum::debug_handler]
 async fn handle(
     State(app): State<Arc<AppState>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
     let head_only = req.method() == axum::http::Method::HEAD;
@@ -133,7 +131,7 @@ yspl IPTV 直播网关运行中 (端口: {})\n\
     if let Some(raw_slug) = match_channel_path(&path) {
         let proto = forwarded_proto(&req);
         let host = host_header(&req, &app);
-        return channel_playlist(&app, &proto, &host, addr, &raw_slug, &query, head_only).await;
+        return channel_playlist(&app, &proto, &host, &raw_slug, &query, head_only).await;
     }
     text_response(404, "not found\n", head_only)
 }
@@ -157,9 +155,27 @@ fn health_response(app: &AppState, head_only: bool) -> Response {
             (false, 0, String::new(), 0)
         }
     };
+    // Python 20261125：新增 jce 段（协议标识 / 活跃窗口缓存数 / 门控统计）
+    let (gate_in_flight, gate_waiting, gate_cooldown_ms) = crate::jce_gate::global_jce_gate().stats();
+    let jce_cached = app
+        .channel_map
+        .read()
+        .values()
+        .filter(|c| {
+            let g = c.lock();
+            !g.jce_m3u8_url.is_empty() && now_f64() < g.jce_url_hard_expire
+        })
+        .count();
     let health = serde_json::json!({
         "ok": true,
         "version": VERSION,
+        "jce": {
+            "protocol": "ios-50001",
+            "cached_live_windows": jce_cached,
+            "in_flight": gate_in_flight,
+            "waiting": gate_waiting,
+            "cooldown_rem_ms": gate_cooldown_ms,
+        },
         "uptime_sec": (now - app.server_start_time) as i64,
         "engine": {
             "ready": app.ready(),
@@ -180,7 +196,7 @@ fn diag_response(app: &AppState, head_only: bool) -> Response {
     let now = now_f64();
     let mut info = vec![
         "====================================================".to_string(),
-        format!("yspl v0.1.0 诊断报告 (运行时间: {}s)", (now - app.server_start_time) as i64),
+        format!("ysp-live {VERSION} 诊断报告 (运行时间: {}s)", (now - app.server_start_time) as i64),
         "====================================================".to_string(),
     ];
     let engine_status = if app.ready() { "就绪" } else { "未就绪(1080p自动回退)" };
@@ -209,6 +225,20 @@ fn diag_response(app: &AppState, head_only: bool) -> Response {
     if !hb_err.is_empty() {
         info.push(format!("Slot 0 心跳日志: {hb_err}"));
     }
+    // Python 20261125：JCE 1080p 通道状态行
+    let (gate_in_flight, gate_waiting, gate_cooldown_ms) = crate::jce_gate::global_jce_gate().stats();
+    let jce_cached = app
+        .channel_map
+        .read()
+        .values()
+        .filter(|c| {
+            let g = c.lock();
+            !g.jce_m3u8_url.is_empty() && now_f64() < g.jce_url_hard_expire
+        })
+        .count();
+    info.push(format!(
+        "JCE 1080p 通道: 协议=iOS-50001, 活跃窗口缓存={jce_cached}路, 排队={gate_waiting}, 冷却剩余={gate_cooldown_ms}ms, 在飞={gate_in_flight}"
+    ));
     let c = app.ts_cache.stats();
     info.push(format!(
         "分片内存缓存: 条目={}, 占用={}MB, 命中率={} (命中:{}/未中:{})",
@@ -225,10 +255,19 @@ fn diag_response(app: &AppState, head_only: bool) -> Response {
                 } else {
                     "从未拉取".to_string()
                 };
-                let mode = if app.active_backend.contains(&meta.slug) && app.ready() {
-                    "4K/高码率".to_string()
-                } else {
+                // Python 20261125：来源优先用 timeline.source
+                let mode = if app.active_backend.contains(&meta.slug) {
+                    match c.timeline.source.clone() {
+                        Some(s) if s == "device" => "4K/高码率".to_string(),
+                        Some(s) => s,
+                        None => {
+                            if c.last_ok > 0.0 { c.mode.clone() } else { "idle".to_string() }
+                        }
+                    }
+                } else if c.last_ok > 0.0 {
                     c.mode.clone()
+                } else {
+                    "idle".to_string()
                 };
                 (age, mode, c.last_error.clone())
             } else {
@@ -400,11 +439,66 @@ async fn engine_proxy(app: &Arc<AppState>, query: &str, head_only: bool) -> Resp
     }
 }
 
+/// RAII 客户端注册（对齐 Python `ch.register_client` / `unregister_client`）：
+/// handler future 因客户端断开被 drop 时自动注销。
+struct LiveClientGuard {
+    ch: SharedChannel,
+}
+
+impl Drop for LiveClientGuard {
+    fn drop(&mut self) {
+        self.ch.lock().unregister_client();
+    }
+}
+
+/// 单次直播播放列表发送请求参数。
+struct LiveSend<'a> {
+    origin: &'a str,
+    source: &'a str,
+    playlist: String,
+    started: f64,
+    cached: bool,
+}
+
+/// 对齐 Python `Handler.send_live_playlist`：
+/// 高码率频道经 LiveTimeline 发布（跨源时间轴连续性），带 X-YSP-Source / X-SWR 头。
+fn send_live_playlist(app: &AppState, ch: &SharedChannel, req: LiveSend<'_>, head_only: bool) -> Response {
+    let mut source_out = req.source.to_string();
+    let mut playlist_out = req.playlist;
+    let slug = { ch.lock().slug.clone() };
+    if app.active_backend.contains(&slug) {
+        let (src, pl, upgraded) = {
+            let mut c = ch.lock();
+            let previous = c.timeline.source.clone();
+            let out = c.timeline.publish(req.source, &playlist_out, req.started, req.origin);
+            let upgraded = matches!(previous.as_deref(), Some("jce" | "bk" | "engine"))
+                && out.source == "device";
+            (out.source, out.playlist, upgraded)
+        };
+        source_out = src;
+        playlist_out = pl;
+        if upgraded {
+            log(format!("[{slug}] 直播播放列表已自动切换到高码率"), 2.0);
+        }
+    }
+    let mut extra: Vec<(String, String)> = Vec::new();
+    if req.cached {
+        extra.push(("X-SWR".into(), "HIT".into()));
+    }
+    extra.push(("X-YSP-Source".into(), source_out));
+    send(
+        200,
+        playlist_out.into_bytes(),
+        "application/vnd.apple.mpegurl",
+        head_only,
+        &extra,
+    )
+}
+
 async fn channel_playlist(
     app: &Arc<AppState>,
     proto: &str,
     host: &str,
-    addr: SocketAddr,
     raw_slug: &str,
     query: &str,
     head_only: bool,
@@ -413,54 +507,35 @@ async fn channel_playlist(
     let Some(ch) = app.get_or_create_channel(&canonical) else {
         return text_response(404, "未知频道\n", head_only);
     };
+    let origin = format!("{proto}://{host}");
+    // 对齐 Python：live_request_started（单调时钟，用于 timeline 乱序保护）
+    let live_request_started = mono_now();
 
+    // ---- 时移回看：走签名 URL 缓存 + CDN 回退 + 门控取消 ----
     if let Some((start, end)) = hls::parse_catchup_query(query) {
         if crate::channels::supports_timeshift(&canonical) {
-            let (pid, sid, defn) = {
-                let c = ch.lock();
-                (c.pid.clone(), c.sid.clone(), c.defn.clone())
-            };
-            match crate::jce::jce_timeshift_url(hls::client(), &pid, &sid, start, end, &defn).await {
-                Ok(m3u8_url) => {
-                    if let Ok(pl) = crate::jce::fetch_abs_playlist(hls::client(), &m3u8_url, 0).await {
-                        return send(200, pl.into_bytes(), "application/vnd.apple.mpegurl", head_only, &[]);
-                    }
-                }
+            match hls::fetch_jce_catchup_playlist(&ch, start, end).await {
+                Ok(pl) => return send(200, pl.into_bytes(), "application/vnd.apple.mpegurl", head_only, &[]),
+                Err(e) if e.is_jce_disconnected() => return text_response(200, "", head_only),
                 Err(e) => log(format!("[{canonical}] 时移获取失败: {e}，回退直播"), 10.0),
             }
         }
     }
 
-    let client_ip = addr.ip().to_string();
+    // ---- 高码率 device 路径（Python 20261125：删除单客户端高码率锁）----
     let resolver = app.resolver.read().clone();
-    let mut high_lock_allowed = false;
     if app.active_backend.contains(&canonical) && app.ready() {
         if let Some(r) = &resolver {
             if !r.is_channel_in_cooldown(&canonical) {
-                high_lock_allowed = app.high_locks.check_and_update(&canonical, &client_ip);
-            }
-        }
-    }
-    if app.active_backend.contains(&canonical) && app.ready() && high_lock_allowed {
-        if let Some(r) = &resolver {
-            if !r.is_channel_in_cooldown(&canonical) {
                 match r.fetch_channel_playlist(&canonical, host, proto).await {
-                    Ok(Some(pl)) if pl.contains("#EXTM3U") => {
-                        let prev_src = {
-                            let mut c = ch.lock();
-                            let prev = c.last_m3u8_source.clone();
-                            c.last_m3u8_source = "device".to_string();
-                            c.last_built_playlist.clear();
-                            c.last_built_time = 0.0;
-                            prev
-                        };
-                        let body = if prev_src == "bk" { hls::inject_hls_discontinuity(&pl) } else { pl };
-                        return send(200, body.into_bytes(), "application/vnd.apple.mpegurl", head_only, &[]);
+                    Ok(Some(pl))
+                        if pl.contains("#EXTM3U")
+                            && (pl.contains("#EXTINF:") || pl.contains("#EXT-X-STREAM-INF:")) =>
+                    {
+                        return send_live_playlist(app, &ch, LiveSend { origin: &origin, source: "device", playlist: pl, started: live_request_started, cached: false }, head_only);
                     }
                     Ok(Some(_)) => {}
-                    Ok(None) => {
-
-                    }
+                    Ok(None) => {}
                     Err(e) => {
                         record_high_failure(r, &canonical, &e);
                     }
@@ -469,44 +544,47 @@ async fn channel_playlist(
         }
     }
 
+    // ---- 缓存路径：5s 内且刷新线程存活且最近成功 → SWR HIT ----
     let now_ts = now_f64();
     ch.lock().last_access = now_ts;
-    let (cached_pl, cached_age) = {
+    let (cached_pl, cached_source, cached_age, refresh_thread_alive, refresh_recent) = {
         let c = ch.lock();
-        (c.last_built_playlist.clone(), now_ts - c.last_built_time)
+        let recent = c.last_ok > 0.0 && now_ts - c.last_ok <= 10.0f64.max(REFRESH_INTERVAL * 2.5);
+        (
+            c.last_built_playlist.clone(),
+            c.last_built_source.clone(),
+            now_ts - c.last_built_time,
+            c.thread_alive,
+            recent,
+        )
     };
-    if !cached_pl.is_empty() && cached_age < 15.0 && cached_pl.contains("#EXTM3U") {
-        let prev_src = {
-            let mut c = ch.lock();
-            let prev = c.last_m3u8_source.clone();
-            c.last_m3u8_source = "bk".to_string();
-            prev
-        };
-        let body = if prev_src == "device" { hls::inject_hls_discontinuity(&cached_pl) } else { cached_pl };
-        let resp = send(200, body.into_bytes(), "application/vnd.apple.mpegurl", head_only,
-            &[("X-SWR".into(), "HIT".into())]);
-        if cached_age > 6.0 {
-            hls::trigger_background_refresh(app, &ch);
-        }
-        return resp;
+    if !cached_pl.is_empty() && cached_age < 5.0 && refresh_thread_alive && refresh_recent
+        && cached_pl.contains("#EXTM3U")
+    {
+        return send_live_playlist(app, &ch, LiveSend { origin: &origin, source: &cached_source, playlist: cached_pl, started: live_request_started, cached: true }, head_only);
     }
 
-    hls::ensure_channel(app, &ch).await;
-    if let Some(pl) = hls::build_playlist(&ch, true) {
-        if pl.contains("#EXTM3U") {
-            let prev_src = {
-                let mut c = ch.lock();
-                let prev = c.last_m3u8_source.clone();
-                c.last_m3u8_source = "bk".to_string();
-                prev
-            };
-            let body = if prev_src == "device" { hls::inject_hls_discontinuity(&pl) } else { pl };
-            return send(200, body.into_bytes(), "application/vnd.apple.mpegurl", head_only, &[]);
-        }
+    // ---- 注册客户端 + 前台刷新 ----
+    {
+        ch.lock().register_client();
     }
-    if let Some(pl) = hls::fetch_upstream_engine_playlist(app, &canonical, host, proto).await {
-        if pl.contains("#EXTM3U") {
-            return send(200, pl.into_bytes(), "application/vnd.apple.mpegurl", head_only, &[]);
+    let _client_guard = LiveClientGuard { ch: ch.clone() };
+    hls::ensure_channel(app, &ch).await;
+    let _ = hls::build_playlist(&ch, true);
+    let (source, pl) = {
+        let c = ch.lock();
+        (c.last_built_source.clone(), c.last_built_playlist.clone())
+    };
+    if pl.contains("#EXTM3U") {
+        return send_live_playlist(app, &ch, LiveSend { origin: &origin, source: &source, playlist: pl, started: live_request_started, cached: false }, head_only);
+    }
+    // （客户端断开时 handler future 已被 drop，无需显式探测，等价于 Python 的
+    //  _is_socket_closed 检查。）
+
+    // ---- engine 兜底 ----
+    if let Some(upstream_pl) = hls::fetch_upstream_engine_playlist(app, &canonical, host, proto).await {
+        if upstream_pl.contains("#EXTM3U") {
+            return send_live_playlist(app, &ch, LiveSend { origin: &origin, source: "engine", playlist: upstream_pl, started: live_request_started, cached: false }, head_only);
         }
     }
     let (name, err) = {

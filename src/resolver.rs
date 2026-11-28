@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -226,41 +225,14 @@ impl Resolver {
         result
     }
 
-    fn acquire_prefetch_preemption(&self, channel: &str) -> Arc<AtomicBool> {
-        let mut map = self.app.prefetch_events.lock();
-        for (ch, flag) in map.iter() {
-            if ch != channel {
-                flag.store(true, Ordering::SeqCst);
-                log(format!("[{ch}] 收到新换台插队请求，已抢占并中断其后台预取"), 2.0);
-            }
-        }
-        let flag = Arc::new(AtomicBool::new(false));
-        map.insert(channel.to_string(), flag.clone());
-        flag
-    }
-
-    fn release_prefetch_preemption(&self, channel: &str) {
-        self.app.prefetch_events.lock().remove(channel);
-    }
-
+    /// 对齐 Python 20261125：删除预取抢占机制，worker 简化为纯 sleep + generation 校验。
     async fn zap_resolve_worker(self: Arc<Self>, channel: &str, gen: i64, delay: f64) {
-        let cancel = self.acquire_prefetch_preemption(channel);
-        let step = 0.2;
-        let mut waited = 0.0;
-        while waited < delay {
-            if cancel.load(Ordering::SeqCst) {
-                self.release_prefetch_preemption(channel);
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs_f64(step)).await;
-            waited += step;
-        }
+        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
         let now = now_f64();
         {
             let mut st = self.state.lock();
             if gen != st.zap_generations.get(channel).copied().unwrap_or(0) {
                 st.zap_pending_channels.remove(channel);
-                self.release_prefetch_preemption(channel);
                 return;
             }
             let last_acc = st.channel_last_access.get(channel).copied().unwrap_or(0.0);
@@ -272,17 +244,13 @@ impl Resolver {
                 if st.zap_pending == channel {
                     st.zap_pending.clear();
                 }
-                self.release_prefetch_preemption(channel);
                 return;
             }
         }
-        if !cancel.load(Ordering::SeqCst) {
-            match self.ensure_channel(channel, true).await {
-                Ok(_) => log(format!("[{channel}] 高码率后台预取完成, 继续停留将自动升级"), 10.0),
-                Err(e) => log(format!("[{channel}] 高码率后台预取失败: {e}, 继续 1080p"), 10.0),
-            }
+        match self.ensure_channel(channel, true).await {
+            Ok(_) => log(format!("[{channel}] 高码率后台预取完成, 继续停留将自动升级"), 10.0),
+            Err(e) => log(format!("[{channel}] 高码率后台预取失败: {e}, 继续 1080p"), 10.0),
         }
-        self.release_prefetch_preemption(channel);
         let mut st = self.state.lock();
         st.zap_pending_channels.remove(channel);
         if st.zap_pending == channel {
@@ -693,8 +661,15 @@ impl Resolver {
             probe
         };
         let playback_headers = cctv_playback_headers_for_entry(entry);
-        let (status, content_type, text) =
-            match crate::hls::fetch_playlist_http1(&self.generic_client, &entry.final_url, &playback_headers).await {
+        let (status, content_type, text) = match crate::hls::fetch_playlist_http1(
+            &self.generic_client,
+            &entry.final_url,
+            &playback_headers,
+            &self.app.engine_proxy_suffixes,
+            self.app.engine_port,
+        )
+        .await
+        {
                 Ok(v) => v,
                 Err(err) => {
                     self.record_recoverable_error(err.message());
@@ -719,8 +694,9 @@ impl Resolver {
             return Err(err);
         }
         self.clear_recoverable_error_count();
-        let mut body = crate::hls::rewrite_playlist_urls(&text, &entry.final_url);
-        body = Self::proxy_playlist_ts_urls(&body, proxy_origin, proxy_prefix);
+        // Python 20261125：重写职责移入 fetch_playlist_http1（对 2xx 响应做
+        // rewrite_playlist_urls），这里只保留 TS 代理改写，避免双重重写。
+        let body = Self::proxy_playlist_ts_urls(&text, proxy_origin, proxy_prefix);
         if self.args.playlist_cache_ttl > 0.0 {
             let now2 = now_f64();
             let c = PlaylistCacheEntry {

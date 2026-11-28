@@ -35,6 +35,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
+    // Python 20261125：初始化 JCE 1080p 持久化设备身份（jce-state.json）
+    let (_, jce_from_disk) = yspl::jce_identity::init_jce_identity(&data_dir);
+    log(
+        format!(
+            "[系统] JCE 1080p 身份就绪: iOS 50001 ({}, 窗口复用 14m)",
+            if jce_from_disk { "已加载持久化状态" } else { "已生成新设备状态" }
+        ),
+        0.0,
+    );
+
     log(format!(
         "[系统] 高码率模式: {}",
         if cli.no_4k {
@@ -62,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let c_yangshi = app.directory.count_cctv();
     let c_weishi = app.directory.count_weishi();
     log("====================================================================", 0.0);
-    log(format!("yspl v0.1.0 启动成功: {count} 个独立频道 (央视 {c_yangshi} 路, 卫视 {c_weishi} 路)"), 0.0);
+    log(format!("ysp-live {} 启动成功: {count} 个独立频道 (央视 {c_yangshi} 路, 卫视 {c_weishi} 路)", yspl::constants::VERSION), 0.0);
     log(format!("全频道订阅:   http://localhost:{}/all.m3u", cli.port), 0.0);
     log(format!("系统健康度:   http://localhost:{}/health", cli.port), 0.0);
     log(format!("实时诊断日志: http://localhost:{}/diag", cli.port), 0.0);

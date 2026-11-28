@@ -5,6 +5,10 @@ pub enum YsptpError {
     Msg(String),
 
     DeadHost(String),
+
+    /// 客户端已断开（Python 20261125 的 `JceClientDisconnected`）：
+    /// 前台刷新时已无在线客户端，应立即中止，不计入失败。
+    JceDisconnected,
 }
 
 impl YsptpError {
@@ -16,14 +20,23 @@ impl YsptpError {
         YsptpError::DeadHost(s.into())
     }
 
+    pub fn jce_disconnected() -> Self {
+        YsptpError::JceDisconnected
+    }
+
     pub fn message(&self) -> &str {
         match self {
             YsptpError::Msg(s) | YsptpError::DeadHost(s) => s,
+            YsptpError::JceDisconnected => "client disconnected",
         }
     }
 
     pub fn is_dead_host(&self) -> bool {
         matches!(self, YsptpError::DeadHost(_))
+    }
+
+    pub fn is_jce_disconnected(&self) -> bool {
+        matches!(self, YsptpError::JceDisconnected)
     }
 }
 

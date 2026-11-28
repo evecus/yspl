@@ -1,4 +1,4 @@
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "20261127";
 
 pub const AK: &str = "9f5c54c4ed0e50109b800f7e28fec205";
 pub const RSA_PUBLIC_KEY_B64: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkKeLy4ywWLSnBkwRyqYgF3HMIj05V5uuh5HjyEsZOWnu1NHu3jPQv3sr32wwQNYv5qapsNXmNgLUDHtgHZxqPQAYXltjSRc0qhcD286t62wOIHId8zXS3s1Jy4rgU4qjQWzI9rp/1sE0pMsmwTaJa4zuJ5iz8VwF8Av5oJ1k+HxY+/HLnjNlW1hmWLpuDYmkZYuAoTHa1VGeHQh9FEKI8ZcL3GTQphShUoC+Kg3P1hGUVTtCYapmzPS5lkAdwebuzwvTCfGiTErYZCnPBUSeV7BVlgjtLYIi29KvF0a8FHsJMfe/UdHcyW/RihsIYOtDQcRRpFGXyPXbVrzFJse24QIDAQAB";
@@ -35,24 +35,45 @@ pub const RESULT_REGISTER_RETRY_LATER: i64 = 695;
 pub const LOGO_BASE: &str = "https://garysclub.sharewithyou.dpdns.org/logos/ysp-live-logos";
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
-pub const REFRESH_INTERVAL: f64 = 10.0;
+pub const REFRESH_INTERVAL: f64 = 5.0;
 pub const IDLE_TIMEOUT: f64 = 120.0;
 pub const LINK_IDLE_TIMEOUT: f64 = 15.0;
 pub const WINDOW: i64 = 300;
 pub const MAX_SEGS: usize = 120;
+// Python 20261125: Channel.seen_keys 上限从 MAX_SEGS*2 改为固定 2000
+pub const SEEN_KEYS_MAX: usize = 2000;
 pub const BK_URL_TTL: f64 = 300.0;
 pub const DEFAULT_SERVER_PORT: u16 = 8767;
 pub const DEFAULT_ENGINE_PORT: u16 = 8787;
 pub const TS_MAX_BYTES: usize = 35 * 1024 * 1024;
 
-pub const VER_NAME: &str = "3.2.7.26212";
-pub const VER_CODE_STR: &str = "302070";
-pub const VER_CODE_I32: i32 = 302070;
+pub const VER_NAME: &str = "3.5.8.23890";
+pub const VER_CODE_STR: &str = "23890";
+pub const VER_CODE_I32: i32 = 23890;
 pub const APP_ID: &str = "1200013";
 pub const QMF_APP_ID: i32 = 10012;
 pub const QMF_PLATFORM: i8 = 1;
 pub const BIZ_ID: i64 = 0;
-pub const CHAN_ID: &str = "10070";
+pub const CHAN_ID: &str = "50001";
+// QMF 封包外层客户端版本号（Python 20261125 把旧 VER_CODE 302070 固化为 QMF_CLIENT_VER）
+pub const QMF_CLIENT_VER: i32 = 302070;
+
+// ---- Python 20261125 新增的 JCE 1080p 通道常量 ----
+/// JCE 签名请求冷却（成功或 35005 限流后）
+pub const JCE_COOLDOWN_SEC: f64 = 10.25;
+/// JCE 签名请求最小间隔（前台优先门控 pacing）
+pub const JCE_MIN_PACING_SEC: f64 = 0.75;
+/// JCE 直播窗口：now-120s ~ now+900s（"窗口复用 14m"）
+pub const JCE_LIVE_PAST_SEC: i64 = 120;
+pub const JCE_LIVE_FUTURE_SEC: i64 = 900;
+/// JCE 播放列表 URL 软/硬过期（软过期前台也会重新签名；硬过期后缓存彻底失效）
+pub const JCE_LIVE_SOFT_TTL_SEC: f64 = 810.0;
+pub const JCE_LIVE_HARD_TTL_SEC: f64 = 885.0;
+/// 时移回看 URL LRU 缓存
+pub const JCE_CATCHUP_CACHE_MAX: usize = 128;
+pub const JCE_CATCHUP_CACHE_TTL: f64 = 60.0;
+/// 客户端离开后的宽限期（has_live_client）
+pub const LIVE_CLIENT_GRACE_SEC: f64 = 0.35;
 
 pub const CK_PLATFORM: u32 = 4330403;
 pub const CK_APPVER: &str = "V8.22.1035.3031";
@@ -72,14 +93,6 @@ pub const BK_H264_B64: &str = "SCgzMDoxMDgwLDYwOjEwODB8MzA6MTA4MCw2MDoxMDgwKQ=="
 
 pub const APP_CHANNEL: &str = "dangbei";
 pub const APP_VERSION: &str = "1.4.1";
-
-pub fn high_lock_timeout() -> f64 {
-    std::env::var("YSP_HIGH_LOCK_TIMEOUT")
-        .ok()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(25.0)
-        .max(1.0)
-}
 
 pub fn env_only_4k() -> bool {
     matches!(

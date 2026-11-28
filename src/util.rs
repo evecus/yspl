@@ -20,6 +20,17 @@ pub fn now_f64() -> f64 {
         .as_secs_f64()
 }
 
+static MONO_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 单调时钟秒数（对齐 Python 的 time.monotonic() 用途：
+/// JCE 门控计时 / live_request_started 排序 / 客户端离开时间戳）。
+pub fn mono_now() -> f64 {
+    MONO_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
 pub fn current_time_ms() -> i64 {
     (now_f64() * 1000.0) as i64
 }

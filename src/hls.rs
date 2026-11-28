@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -62,13 +62,57 @@ pub fn rs_lines(text: &str) -> Vec<String> {
     lines
 }
 
+/// 对 `#EXT-X-*` 标签中的 `URI="..."` 属性做绝对化（对齐 Python 20261125 新增逻辑）。
+fn absolutize_ext_x_uri_attrs(line: &str, base: &Url) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        match rest.find("URI=\"") {
+            Some(pos) => {
+                let prev_ok = pos > 0
+                    && matches!(rest.as_bytes()[pos - 1], b':' | b',');
+                let uri_start = pos + "URI=\"".len();
+                let after = &rest[uri_start..];
+                match after.find('"') {
+                    Some(end) if prev_ok => {
+                        let raw = &after[..end];
+                        let joined = base
+                            .join(raw)
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|_| raw.to_string());
+                        out.push_str(&rest[..uri_start]);
+                        out.push_str(&joined);
+                        rest = &after[end..];
+                    }
+                    _ => {
+                        out.push_str(&rest[..uri_start]);
+                        rest = &rest[uri_start..];
+                    }
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub fn rewrite_playlist_urls(text: &str, base_url: &str) -> String {
     let has_base = Url::parse(base_url)
         .map(|u| !u.scheme().is_empty() && u.host_str().is_some())
         .unwrap_or(false);
     let base = Url::parse(base_url).ok();
     let mut out = String::new();
-    for line in rs_lines(text) {
+    for orig_line in rs_lines(text) {
+        let mut line = orig_line;
+        let stripped = line.trim();
+        if has_base && stripped.starts_with("#EXT-X-") && stripped.contains("URI=\"") {
+            if let Some(b) = base.as_ref() {
+                line = absolutize_ext_x_uri_attrs(&line, b);
+            }
+        }
         let stripped = line.trim();
         if stripped.is_empty() || stripped.starts_with('#') {
             out.push_str(&line);
@@ -106,33 +150,7 @@ pub fn proxy_playlist_ts_urls(playlist: &str, proxy_origin: &str, proxy_prefix: 
     out
 }
 
-pub fn inject_hls_discontinuity(pl: &str) -> String {
-    if pl.contains("#EXT-X-DISCONTINUITY") {
-        return pl.to_string();
-    }
-    let mut out = Vec::new();
-    let mut inserted = false;
-    for line in pl.lines() {
-        let s = line.trim();
-        if !inserted
-            && (s.starts_with("#EXT-X-PROGRAM-DATE-TIME:")
-                || s.starts_with("#EXTINF:")
-                || (!s.is_empty() && !s.starts_with('#')))
-        {
-            out.push("#EXT-X-DISCONTINUITY".to_string());
-            inserted = true;
-        }
-        out.push(line.to_string());
-    }
-    if !inserted {
-        return pl.to_string();
-    }
-    let mut s = out.join("\n");
-    if pl.ends_with('\n') {
-        s.push('\n');
-    }
-    s
-}
+// Python 20261125：inject_hls_discontinuity 已被 timeline::LiveTimeline 取代并删除。
 
 fn set_header(h: &mut Vec<(String, String)>, key: &str, value: &str) {
     if let Some(item) = h.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
@@ -146,12 +164,96 @@ fn pairs(h: &[(String, String)]) -> Vec<(&str, &str)> {
     h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
 }
 
+/// 对齐 Python 20261125 `highest_muxed_variant`：
+/// 从 master playlist 中选 BANDWIDTH 最高的变体；含 EXT-X-MEDIA URI 时返回 None。
+pub fn highest_muxed_variant(playlist: &str) -> Option<String> {
+    let lines: Vec<String> = playlist
+        .lines()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if lines
+        .iter()
+        .any(|s| s.starts_with("#EXT-X-MEDIA:") && s.contains("URI=\""))
+    {
+        return None;
+    }
+    let mut variants: Vec<(i64, String)> = Vec::new();
+    for (tag, uri) in lines.iter().zip(lines.iter().skip(1)) {
+        if tag.starts_with("#EXT-X-STREAM-INF:") && !uri.starts_with('#') {
+            let attrs = tag.split_once(':').map(|x| x.1).unwrap_or("");
+            let bandwidth = attrs
+                .split(',')
+                .filter_map(|p| p.split_once('='))
+                .find(|(k, _)| k.trim() == "BANDWIDTH")
+                .and_then(|(_, v)| v.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            variants.push((bandwidth, uri.clone()));
+        }
+    }
+    variants
+        .into_iter()
+        .max_by_key(|(bw, _)| *bw)
+        .map(|(_, uri)| uri)
+}
+
+fn url_origin(parsed: &Url) -> (String, String) {
+    let host = parsed.host_str().unwrap_or("").to_string();
+    let authority = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.clone(),
+    };
+    (parsed.scheme().to_string(), authority)
+}
+
+fn is_same_origin(a: &(String, String), b: &(String, String)) -> bool {
+    a == b
+}
+
+/// 不依赖 AppState 的安全代理 URL 检查（对齐 Python `_is_safe_engine_proxy_url`）。
+pub fn is_safe_engine_proxy_target(
+    target: &str,
+    suffixes: &[&'static str],
+    engine_port: u16,
+    depth: u8,
+) -> bool {
+    if depth > 2 {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(target) else { return false };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("").to_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "127.0.0.1" || host == "localhost" {
+        if parsed.port() != Some(engine_port) || !parsed.path().starts_with("/segment") {
+            return false;
+        }
+        let qs: HashMap<String, String> =
+            url::form_urlencoded::parse(parsed.query().unwrap_or("").as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+        return qs
+            .get("url")
+            .map(|inner| is_safe_engine_proxy_target(inner, suffixes, engine_port, depth + 1))
+            .unwrap_or(false);
+    }
+    suffixes.iter().any(|s| host == s[1..] || host.ends_with(s))
+}
+
 pub async fn fetch_playlist_http1(
     client: &HttpClient,
     final_url: &str,
     playback_headers: &HashMap<String, String>,
+    suffixes: &[&'static str],
+    engine_port: u16,
 ) -> Result<(u16, String, String)> {
     let mut current_url = final_url.to_string();
+    let mut variant_request = false;
+    let original_origin = Url::parse(final_url).ok().map(|u| url_origin(&u));
     for _ in 0..4 {
         let parsed = Url::parse(&current_url)
             .map_err(|e| YsptpError::new(format!("invalid final URL: {e}")))?;
@@ -159,6 +261,13 @@ pub async fn fetch_playlist_http1(
             return Err(YsptpError::new(format!(
                 "manual playlist fetch currently expects http or https URL, got {}", parsed.scheme()
             )));
+        }
+        let origin = url_origin(&parsed);
+        if variant_request
+            && !is_same_origin(&origin, original_origin.as_ref().unwrap_or(&origin))
+            && !is_safe_engine_proxy_target(&current_url, suffixes, engine_port, 0)
+        {
+            return Err(YsptpError::new("unexpected variant playlist host"));
         }
         let host = parsed.host_str().unwrap_or("").to_string();
         if host.is_empty() {
@@ -169,6 +278,15 @@ pub async fn fetch_playlist_http1(
             None => host.clone(),
         };
         let mut headers = playback_request_headers(playback_headers, None);
+        if variant_request && !is_same_origin(&origin, original_origin.as_ref().unwrap_or(&origin)) {
+            // 跨源变体请求精简头（对齐 Python 20261125）
+            headers.retain(|(k, _)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "accept" | "accept-encoding" | "connection" | "user-agent"
+                )
+            });
+        }
         set_header(&mut headers, "Host", &host_header);
         let raw = client.raw_client();
         let resp = raw
@@ -197,9 +315,31 @@ pub async fn fetch_playlist_http1(
                 continue;
             }
         }
-        return Ok((status, content_type, String::from_utf8_lossy(&body).into_owned()));
+        let mut text = String::from_utf8_lossy(&body).into_owned();
+        if (200..300).contains(&status) {
+            if text.contains("#EXT-X-STREAM-INF:") {
+                if let Some(variant) = highest_muxed_variant(&text) {
+                    let child = Url::parse(&current_url)
+                        .ok()
+                        .and_then(|b| b.join(&variant).ok())
+                        .map(|u| u.to_string());
+                    if let Some(child) = child {
+                        let child_origin = Url::parse(&child).ok().map(|u| url_origin(&u));
+                        let child_ok = child_origin.as_ref().map(|o| is_same_origin(o, &origin)).unwrap_or(false)
+                            || is_safe_engine_proxy_target(&child, suffixes, engine_port, 0);
+                        if child_ok {
+                            current_url = child;
+                            variant_request = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            text = rewrite_playlist_urls(&text, &current_url);
+        }
+        return Ok((status, content_type, text));
     }
-    Err(YsptpError::new("too many redirects fetching playlist"))
+    Err(YsptpError::new("too many redirects or nested variants fetching playlist"))
 }
 
 fn to_header_map(headers: &[(&str, &str)]) -> reqwest::header::HeaderMap {
@@ -388,20 +528,9 @@ pub fn defn_label(defn: &str) -> String {
     }
 }
 
-async fn jce_fetch(ch: &SharedChannel) -> Result<Vec<Segment>> {
-    ch_app_flow_limiter().await;
-    let (pid, sid, defn) = {
-        let c = ch.lock();
-        (c.pid.clone(), c.sid.clone(), c.defn.clone())
-    };
-    let now = now_f64() as i64;
-    let m3u8_url = crate::jce::jce_timeshift_url(client(), &pid, &sid, now - WINDOW, now, &defn).await?;
-    let headers = [("User-Agent", UA)];
-    let resp = client()
-        .send_timeout(reqwest::Method::GET, &m3u8_url, &headers, None, Duration::from_secs(20))
-        .await?;
-    let text = resp.text();
-    let base = Url::parse(&m3u8_url).ok();
+/// 对齐 Python 20261125 `_parse_jce_playlist_segments`。
+fn parse_jce_playlist_segments(text: &str, base_url: &str) -> Vec<Segment> {
+    let base = Url::parse(base_url).ok();
     let mut segs = Vec::new();
     let mut dur = 6.0f64;
     let mut pdt = String::new();
@@ -421,10 +550,209 @@ async fn jce_fetch(ch: &SharedChannel) -> Result<Vec<Segment>> {
             pdt.clear();
         }
     }
-    if segs.is_empty() {
-        return Err(YsptpError::new("empty playlist"));
+    segs
+}
+
+type CatchupKey = (String, i64, i64);
+
+struct CatchupCache {
+    map: HashMap<CatchupKey, (String, f64)>,
+    order: VecDeque<CatchupKey>,
+}
+
+static CATCHUP_CACHE: OnceLock<Mutex<CatchupCache>> = OnceLock::new();
+
+fn catchup_cache() -> &'static Mutex<CatchupCache> {
+    CATCHUP_CACHE.get_or_init(|| {
+        Mutex::new(CatchupCache {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+fn get_cached_catchup_url(key: &CatchupKey) -> Option<String> {
+    let now = now_f64();
+    let mut st = catchup_cache().lock();
+    match st.map.get(key) {
+        None => None,
+        Some((_, exp)) if now >= *exp => {
+            st.map.remove(key);
+            st.order.retain(|k| k != key);
+            None
+        }
+        Some((url, _)) => {
+            let url = url.clone();
+            // LRU move-to-end
+            st.order.retain(|k| k != key);
+            st.order.push_back(key.clone());
+            Some(url)
+        }
     }
-    Ok(segs)
+}
+
+fn set_cached_catchup_url(key: CatchupKey, url: &str) {
+    let now = now_f64();
+    let mut st = catchup_cache().lock();
+    st.order.retain(|k| k != &key);
+    st.order.push_back(key.clone());
+    st.map.insert(key, (url.to_string(), now + JCE_CATCHUP_CACHE_TTL));
+    while st.order.len() > JCE_CATCHUP_CACHE_MAX {
+        if let Some(old) = st.order.pop_front() {
+            st.map.remove(&old);
+        }
+    }
+}
+
+fn evict_cached_catchup_url(key: &CatchupKey) {
+    let mut st = catchup_cache().lock();
+    st.map.remove(key);
+    st.order.retain(|k| k != key);
+}
+
+/// 对齐 Python 20261125 `fetch_jce_catchup_playlist`：
+/// 时移回看按 (slug, start, end) 缓存签名 URL（LRU 128 条 / TTL 60s），
+/// 主 CDN 失败回退 bkt 备用域名；等待签名期间客户端断开则自动取消（tokio drop）。
+pub async fn fetch_jce_catchup_playlist(
+    ch: &SharedChannel,
+    start_ts: i64,
+    end_ts: i64,
+) -> Result<String> {
+    let (slug, pid, sid, defn) = {
+        let c = ch.lock();
+        (c.slug.clone(), c.pid.clone(), c.sid.clone(), c.defn.clone())
+    };
+    let key: CatchupKey = (slug, start_ts, end_ts);
+    let headers = crate::jce::jce_playlist_headers();
+    for attempt in 0..2 {
+        let cached_url = if attempt == 0 { get_cached_catchup_url(&key) } else { None };
+        let had_cached = cached_url.is_some();
+        let m3u8_url = match cached_url {
+            Some(u) => u,
+            None => {
+                let url = crate::jce::jce_timeshift_url(
+                    client(), &pid, &sid, start_ts, end_ts, &defn, true,
+                )
+                .await?;
+                set_cached_catchup_url(key.clone(), &url);
+                url
+            }
+        };
+        let mut last_err: Option<YsptpError> = None;
+        for cand in crate::jce::jce_playback_candidates(&m3u8_url) {
+            match crate::jce::fetch_abs_playlist(client(), &cand, 0, Some(&headers), 8.0).await {
+                Ok(pl) if pl.contains("#EXTM3U") => {
+                    if cand != m3u8_url {
+                        set_cached_catchup_url(key.clone(), &cand);
+                    }
+                    return Ok(pl);
+                }
+                Ok(_) => last_err = Some(YsptpError::new("invalid catchup playlist")),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if had_cached {
+            evict_cached_catchup_url(&key);
+            continue;
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+    }
+    Err(YsptpError::new("catchup playlist unavailable"))
+}
+
+async fn jce_fetch(ch: &SharedChannel, is_foreground: bool) -> Result<Vec<Segment>> {
+    let headers = crate::jce::jce_playlist_headers();
+    let client_online = || -> bool {
+        let c = ch.lock();
+        c.has_live_client(LIVE_CLIENT_GRACE_SEC)
+    };
+    for attempt in 0..2 {
+        if is_foreground && !client_online() {
+            return Err(YsptpError::jce_disconnected());
+        }
+        let (cached_url, soft_exp, hard_exp, pid, sid, defn) = {
+            let c = ch.lock();
+            (
+                c.jce_m3u8_url.clone(),
+                c.jce_url_soft_expire,
+                c.jce_url_hard_expire,
+                c.pid.clone(),
+                c.sid.clone(),
+                c.defn.clone(),
+            )
+        };
+        let now_f = now_f64();
+        let can_reuse = !cached_url.is_empty()
+            && (now_f < soft_exp
+                || (now_f < hard_exp
+                    && !is_foreground
+                    && crate::jce_gate::global_jce_gate().cooldown_remaining() > 0.0));
+        let (m3u8_url, used_cached) = if can_reuse && attempt == 0 {
+            (cached_url.clone(), true)
+        } else {
+            let now_i = now_f as i64;
+            let url = crate::jce::jce_timeshift_url(
+                client(),
+                &pid,
+                &sid,
+                now_i - JCE_LIVE_PAST_SEC,
+                now_i + JCE_LIVE_FUTURE_SEC,
+                &defn,
+                is_foreground,
+            )
+            .await?;
+            {
+                let mut c = ch.lock();
+                c.jce_m3u8_url = url.clone();
+                c.jce_url_soft_expire = now_f + JCE_LIVE_SOFT_TTL_SEC;
+                c.jce_url_hard_expire = now_f + JCE_LIVE_HARD_TTL_SEC;
+            }
+            (url, false)
+        };
+        let mut last_err: Option<YsptpError> = None;
+        for cand in crate::jce::jce_playback_candidates(&m3u8_url) {
+            if is_foreground && !client_online() {
+                return Err(YsptpError::jce_disconnected());
+            }
+            match client()
+                .send_timeout(reqwest::Method::GET, &cand, &pairs(&headers), None, Duration::from_secs(6))
+                .await
+            {
+                Ok(resp) => {
+                    let final_url = if resp.final_url.is_empty() { cand.clone() } else { resp.final_url.clone() };
+                    let segs = parse_jce_playlist_segments(&resp.text(), &final_url);
+                    if segs.is_empty() {
+                        last_err = Some(YsptpError::new("empty playlist"));
+                        continue;
+                    }
+                    if cand != m3u8_url {
+                        let mut c = ch.lock();
+                        if c.jce_m3u8_url == m3u8_url {
+                            c.jce_m3u8_url = cand.clone();
+                        }
+                    }
+                    return Ok(segs);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if used_cached {
+            // 缓存 URL 拉取失败：失效并重新签名
+            let mut c = ch.lock();
+            if c.jce_m3u8_url == cached_url {
+                c.jce_m3u8_url.clear();
+                c.jce_url_soft_expire = 0.0;
+                c.jce_url_hard_expire = 0.0;
+            }
+            continue;
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+    }
+    Err(YsptpError::new("jce playlist fetch failed"))
 }
 
 async fn ch_app_flow_limiter() {
@@ -433,12 +761,8 @@ async fn ch_app_flow_limiter() {
     L.get_or_init(|| ApiFlowLimiter::new(700, 250)).wait_slot().await;
 }
 
-async fn jce_refresh(ch: &SharedChannel) -> Result<bool> {
-    let segs = match jce_fetch(ch).await {
-        Ok(v) => v,
-        Err(e) if e.is_dead_host() => return Err(e),
-        Err(e) => return Err(e),
-    };
+async fn jce_refresh(ch: &SharedChannel, is_foreground: bool) -> Result<bool> {
+    let segs = jce_fetch(ch, is_foreground).await?;
     let is_init;
     let mut added = 0i64;
     let info;
@@ -449,7 +773,7 @@ async fn jce_refresh(ch: &SharedChannel) -> Result<bool> {
             for (_, pdt, url) in &segs {
                 let k = seg_key(url, pdt);
                 if !c.seen_keys.contains(&k) {
-                    if c.seen_keys.len() >= MAX_SEGS * 2 { c.seen_keys.pop_front(); }
+                    if c.seen_keys.len() >= SEEN_KEYS_MAX { c.seen_keys.pop_front(); }
                     c.seen_keys.push_back(k);
                 }
             }
@@ -476,7 +800,7 @@ async fn jce_refresh(ch: &SharedChannel) -> Result<bool> {
                 if c.seen_keys.contains(&key) {
                     continue;
                 }
-                if c.seen_keys.len() >= MAX_SEGS * 2 { c.seen_keys.pop_front(); }
+                if c.seen_keys.len() >= SEEN_KEYS_MAX { c.seen_keys.pop_front(); }
                 c.seen_keys.push_back(key.clone());
                 c.seq += 1;
                 let seq = c.seq;
@@ -520,7 +844,7 @@ async fn bk_refresh(ch: &SharedChannel) -> Result<bool> {
     let mut last_err = String::new();
     for attempt in 0..2 {
         for u in &urls {
-            match crate::jce::fetch_abs_playlist(client(), u, 0).await {
+            match crate::jce::fetch_abs_playlist(client(), u, 0, None, 10.0).await {
                 Ok(pl) if pl.contains("#EXTM3U") => {
                     let mut c = ch.lock();
                     c.bk_playlist = pl;
@@ -539,10 +863,24 @@ async fn bk_refresh(ch: &SharedChannel) -> Result<bool> {
             }
         }
         if attempt == 0 {
-            if let Ok(new_urls) = crate::jce::bk_playurls(client(), &sid, &pid, &defn).await {
-                urls = new_urls;
-                ch.lock().bk_urls_time = now_f64();
-                log(format!("[{}] {} 地址已过期，已重新拉取", ch.lock().slug, defn_label(&defn)), 10.0);
+            log(
+                format!("[{}] BK 播放列表拉取失败: {last_err}，刷新备用地址后重试", ch.lock().slug),
+                10.0,
+            );
+            match crate::jce::bk_playurls(client(), &sid, &pid, &defn).await {
+                Ok(new_urls) if !new_urls.is_empty() => {
+                    urls = new_urls.clone();
+                    let mut c = ch.lock();
+                    c.bk_urls = new_urls;
+                    c.bk_urls_time = now_f64();
+                    log(format!("[{}] BK 备用地址已更新 ({} 地址)", c.slug.clone(), urls.len()), 10.0);
+                }
+                Ok(_) => {
+                    last_err.push_str("; refreshed URL list is empty");
+                }
+                Err(refresh_error) => {
+                    last_err.push_str(&format!("; URL refresh: {}", refresh_error.message()));
+                }
             }
         }
     }
@@ -550,42 +888,82 @@ async fn bk_refresh(ch: &SharedChannel) -> Result<bool> {
         let mut c = ch.lock();
         c.bk_urls.clear();
         c.bk_urls_time = 0.0;
+        log(format!("[{}] BK 连续拉取失败: {}", c.slug.clone(), last_err.chars().take(160).collect::<String>()), 10.0);
     }
     Err(YsptpError::new(if last_err.is_empty() { "bk playlist failed".to_string() } else { last_err[..last_err.len().min(120)].to_string() }))
 }
 
-pub async fn refresh_once(ch: &SharedChannel) -> bool {
+/// 对齐 Python 20261125 `refresh_once`：BK↔JCE 双向互切，
+/// 前台刷新时客户端断开（JceDisconnected）立即中止，不计失败。
+pub async fn refresh_once(ch: &SharedChannel, is_foreground: bool) -> bool {
     let mode = { ch.lock().mode.clone() };
-    let result = if mode == "bk" {
-        bk_refresh(ch).await
+    let result: Result<bool> = if mode == "bk" {
+        match bk_refresh(ch).await {
+            Err(e) if e.is_jce_disconnected() => return false,
+            Err(bk_error) => match jce_refresh(ch, is_foreground).await {
+                Ok(_) => {
+                    {
+                        let mut c = ch.lock();
+                        c.mode = "jce".to_string();
+                    }
+                    log(format!("[{}] BK 暂不可用，已回退 JCE 线路", ch.lock().slug), 15.0);
+                    Ok(true)
+                }
+                Err(e) if e.is_jce_disconnected() => return false,
+                Err(jce_error) => {
+                    let msg = format!("BK: {}; JCE: {}", bk_error.message(), jce_error.message());
+                    let (slug, truncated) = {
+                        let mut c = ch.lock();
+                        c.last_error = msg.chars().take(120).collect();
+                        (c.slug.clone(), c.last_error.clone())
+                    };
+                    log(format!("[{slug}] BK/JCE 双线路刷新失败: {truncated}"), 15.0);
+                    Ok(false)
+                }
+            },
+            ok => ok,
+        }
     } else {
-        match jce_refresh(ch).await {
-            Err(e) if e.is_dead_host() => {
+        match jce_refresh(ch, is_foreground).await {
+            Err(e) if e.is_jce_disconnected() => return false,
+            Err(jce_error) => {
                 {
                     let mut c = ch.lock();
                     c.mode = "bk".to_string();
                 }
-                log(format!("[{}] JCE 域名受限，自动切换 bkliveinfo 备用通道", ch.lock().slug), 10.0);
-                bk_refresh(ch).await
+                log(
+                    format!(
+                        "[{}] JCE 异常/限流，自动切换 bkliveinfo: {}",
+                        ch.lock().slug,
+                        jce_error.message()
+                    ),
+                    10.0,
+                );
+                match bk_refresh(ch).await {
+                    Err(e) if e.is_jce_disconnected() => return false,
+                    Err(bk_error) => {
+                        let msg = format!("JCE: {}; BK: {}", jce_error.message(), bk_error.message());
+                        let (slug, truncated) = {
+                            let mut c = ch.lock();
+                            c.last_error = msg.chars().take(120).collect();
+                            (c.slug.clone(), c.last_error.clone())
+                        };
+                        log(format!("[{slug}] JCE/BK 双线路刷新失败: {truncated}"), 15.0);
+                        Ok(false)
+                    }
+                    ok => ok,
+                }
             }
-            other => other,
+            ok => ok,
         }
     };
-    match result {
-        Ok(true) => {
-            ch.lock().last_ok = now_f64();
-            true
-        }
-        _ => {
-            let e = result.err().map(|e| e.message().to_string()).unwrap_or_default();
-            {
-                let mut c = ch.lock();
-                c.last_error = e.chars().take(120).collect();
-            }
-            log(format!("[{}] {} 刷新异常: {}", ch.lock().slug, defn_label(&ch.lock().defn), ch.lock().last_error), 15.0);
-            false
-        }
+    let ok = matches!(&result, Ok(true));
+    if ok {
+        let mut c = ch.lock();
+        c.last_error.clear();
+        c.last_ok = now_f64();
     }
+    ok
 }
 
 pub fn build_playlist(ch: &SharedChannel, holdback: bool) -> Option<String> {
@@ -593,6 +971,7 @@ pub fn build_playlist(ch: &SharedChannel, holdback: bool) -> Option<String> {
     if c.mode == "bk" {
         if !c.bk_playlist.is_empty() {
             c.last_built_playlist = c.bk_playlist.clone();
+            c.last_built_source = "bk".to_string();
             c.last_built_time = now_f64();
             return Some(c.bk_playlist.clone());
         }
@@ -625,6 +1004,7 @@ pub fn build_playlist(ch: &SharedChannel, holdback: bool) -> Option<String> {
     }
     let res = format!("{}\n", out.join("\n"));
     c.last_built_playlist = res.clone();
+    c.last_built_source = "jce".to_string();
     c.last_built_time = now_f64();
     Some(res)
 }
@@ -682,15 +1062,21 @@ pub async fn ensure_channel(app: &Arc<AppState>, ch: &SharedChannel) {
     };
     if wait_only {
         let ch2 = ch.clone();
-        coalesce_refresh(app, &slug, async move { let _ = refresh_once(&ch2).await; }, 5.0).await;
+        coalesce_refresh(app, &slug, async move { let _ = refresh_once(&ch2, true).await; }, 15.0).await;
         ch.lock().starting = false;
         return;
     }
     if need_fetch {
         let ch2 = ch.clone();
-        coalesce_refresh(app, &slug, async move { let _ = refresh_once(&ch2).await; }, 5.0).await;
+        coalesce_refresh(app, &slug, async move { let _ = refresh_once(&ch2, true).await; }, 15.0).await;
     }
-    if thread_dead {
+    // Python 20261125：线程重启需有已缓存数据（segments 或 bk_playlist 非空），
+    // 避免空频道反复起后台线程。
+    let has_data = {
+        let c = ch.lock();
+        !c.segments.is_empty() || !c.bk_playlist.is_empty()
+    };
+    if thread_dead && has_data {
         ch.lock().thread_alive = true;
         let app2 = app.clone();
         let ch3 = ch.clone();
@@ -714,7 +1100,7 @@ async fn refresh_loop(_app: &Arc<AppState>, ch: &SharedChannel) {
         tokio::time::sleep(Duration::from_secs_f64(REFRESH_INTERVAL)).await;
     }
     while now_f64() - ch.lock().last_access < IDLE_TIMEOUT {
-        let ok = refresh_once(ch).await;
+        let ok = refresh_once(ch, false).await;
         if ok {
             build_playlist(ch, true);
         }
@@ -725,22 +1111,8 @@ async fn refresh_loop(_app: &Arc<AppState>, ch: &SharedChannel) {
     log(format!("[{slug}] 空闲超时，已停止后台拉取"), 10.0);
 }
 
-pub fn trigger_background_refresh(app: &Arc<AppState>, ch: &SharedChannel) {
-    let slug = { ch.lock().slug.clone() };
-    if app.inflight_events.lock().contains_key(&slug) {
-        return;
-    }
-    let app2 = app.clone();
-    let ch2 = ch.clone();
-    let ch3 = ch.clone();
-    tokio::spawn(async move {
-        coalesce_refresh(&app2, &slug, async move {
-            if refresh_once(&ch2).await {
-                build_playlist(&ch3, true);
-            }
-        }, 6.0).await;
-    });
-}
+// Python 20261125：trigger_background_refresh 已无调用点（缓存分支改为强制 5s 内
+// 由 thread 刷新），不可达代码直接删除。
 
 pub fn build_all_m3u(app: &AppState, host: &str, proto: &str, group_filter: Option<&str>, only_4k: bool) -> String {
     let mut lines = vec![
@@ -886,11 +1258,24 @@ mod tests {
     }
 
     #[test]
-    fn discontinuity_injected_once() {
-        let pl = "#EXTM3U\n#EXTINF:6.0,\na.ts\n";
-        let out = inject_hls_discontinuity(pl);
-        assert_eq!(out.matches("#EXT-X-DISCONTINUITY").count(), 1);
-        assert_eq!(inject_hls_discontinuity(&out).matches("#EXT-X-DISCONTINUITY").count(), 1);
+    fn rewrite_playlist_uri_attrs_absolute() {
+        let pl = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1\n#EXTINF:6.0,\nseg1.ts\n";
+        let out = rewrite_playlist_urls(pl, "https://cdn.cctv.cn/live/a/playlist.m3u8");
+        assert!(out.contains("https://cdn.cctv.cn/live/a/key.bin"), "{out}");
+        // 非 EXT-X 标签不做 URI 属性处理；无前导冒号/逗号的 URI= 不改写
+        let pl2 = "#EXTM3U\n#EXT-X-MAP:xyzURI=\"m.bin\"\n";
+        let out2 = rewrite_playlist_urls(pl2, "https://cdn.cctv.cn/live/a/playlist.m3u8");
+        assert!(out2.contains("xyzURI=\"m.bin\""), "{out2}");
+    }
+
+    #[test]
+    fn highest_variant_selection() {
+        let pl = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhi.m3u8\n";
+        assert_eq!(highest_muxed_variant(pl).as_deref(), Some("hi.m3u8"));
+        // 含 EXT-X-MEDIA URI 时不选择（对齐 Python）
+        let pl2 = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n";
+        assert_eq!(highest_muxed_variant(pl2), None);
+        assert_eq!(highest_muxed_variant("#EXTM3U\n"), None);
     }
 
     #[test]
