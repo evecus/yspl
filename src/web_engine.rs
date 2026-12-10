@@ -23,7 +23,6 @@ use url::form_urlencoded;
 use wasmtime::AsContextMut;
 
 use crate::state::AppState;
-use crate::util::log;
 
 // ---------------------------------------------------------------------------
 // 内嵌 WASM 模块（从原 ysp-engine.js 中的 KEYGEN_B64 / TICKET_B64 提取）
@@ -108,7 +107,6 @@ pub struct Keygen {
     memory: wasmtime::Memory,
     get_token_rnd: wasmtime::Func,
     get_signature: wasmtime::Func,
-    malloc: wasmtime::Func,
     free: wasmtime::Func,
     add_to_stack_pointer: wasmtime::Func,
 }
@@ -119,7 +117,6 @@ impl Keygen {
         let ctx = engine_ctx();
         let mut store = wasmtime::Store::new(&ctx.engine, KeygenHeap::new());
 
-        let values = state.values();
         let mut linker = wasmtime::Linker::<KeygenHeap>::new(&ctx.engine);
 
         // __wbg_get_9c1840f7ecd81363(ptr, len) -> idx
@@ -209,7 +206,8 @@ impl Keygen {
 
         let get_token_rnd = get("get_token_rnd")?;
         let get_signature = get("get_signature")?;
-        let malloc = get("__wbindgen_malloc")?;
+        // 仅校验导出存在；malloc 由 wasm 内部调用，宿主侧不直接使用
+        get("__wbindgen_malloc")?;
         let free = get("__wbindgen_free")?;
         let add_to_stack_pointer = get("__wbindgen_add_to_stack_pointer")?;
         let memory = instance
@@ -222,7 +220,6 @@ impl Keygen {
             memory,
             get_token_rnd,
             get_signature,
-            malloc,
             free,
             add_to_stack_pointer,
         })
@@ -295,7 +292,7 @@ struct TicketEnv {
 
 impl TicketEnv {
     fn memory(&self) -> wasmtime::Memory {
-        self.memory.clone().expect("ticket memory 已初始化")
+        self.memory.expect("ticket memory 已初始化")
     }
 }
 
@@ -315,7 +312,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
         wasmtime::MemoryType::new(256, Some(256)).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    store.data_mut().memory = Some(memory.clone());
+    store.data_mut().memory = Some(memory);
 
     let table = wasmtime::Table::new(
         store.as_context_mut(),
@@ -415,7 +412,7 @@ pub fn build_ticket(pid: &str, auth_ts: &str, cnlid: &str, guid: &str) -> Result
             |mut caller: wasmtime::Caller<'_, TicketEnv>, dst: i32, src: i32, len: i32| -> i32 {
                 let m = caller.data().memory();
                 let (d, s, l) = (dst as usize, src as usize, len.max(0) as usize);
-                let buf = m.data(&caller).get(s as usize..(s + l) as usize).map(|x| x.to_vec());
+                let buf = m.data(&caller).get(s..s + l).map(|x| x.to_vec());
                 if let Some(buf) = buf {
                     let _ = m.write(&mut caller, d, &buf);
                 }
@@ -1087,7 +1084,6 @@ async fn engine_segment(
     axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let cors = [(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
     let target = query
         .and_then(|q| {
             form_urlencoded::parse(q.as_bytes())
@@ -1107,7 +1103,7 @@ async fn engine_segment(
     let allowed = crate::channels_data::ALLOWED_ENGINE_PROXY_SUFFIXES;
     let ok = allowed
         .iter()
-        .any(|s| host == &s[1..] || host.ends_with(s));
+        .any(|s| host == s[1..] || host.ends_with(s));
     if !ok {
         return (axum::http::StatusCode::FORBIDDEN, "forbidden segment url\n").into_response();
     }
@@ -1162,7 +1158,6 @@ async fn engine_dispatch(
     use axum::response::IntoResponse;
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|s| s.to_string());
-    let cors = [(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
 
     // /live/{slug}.m3u8 或 /{slug}.m3u8
     let slug = if let Some(rest) = path.strip_prefix("/live/") {
