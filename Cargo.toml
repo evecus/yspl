@@ -13,9 +13,11 @@ path = "src/main.rs"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "cookies", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "gzip", "cookies", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
 aes-gcm = "0.10"
 rsa = "0.9"
 sha1 = "0.10"
@@ -33,6 +35,7 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 bytes = "1"
 futures-util = "0.3"
+wasmtime = "51"
 
 [profile.release]
 opt-level = 2

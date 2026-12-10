@@ -1,4 +1,4 @@
-name: ci
+name: linux arm64 ci
 
 on:
   workflow_dispatch:

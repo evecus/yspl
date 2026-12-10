@@ -19,5 +19,6 @@ pub mod server;
 pub mod state;
 pub mod timeline;
 pub mod util;
+pub mod web_engine;
 
 pub use state::Cli;

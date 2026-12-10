@@ -2,14 +2,27 @@
 
 央视频（YSP）直播网关的 **Rust 全量 1:1 重写**，基线为原版 `yspl-v0.1.0.py`（v0.1.0）。
 所有协议、状态机、路由、持久化格式（`device-state-rs.json` / `proxy-cache-state-rs.json`）、
-CLI 参数与 HTTP 行为均与 Python 版逐字节对齐；Node 伴生引擎 `ysp-engine.js` 与
-`/engine_proxy` 回退按原版保留。
+CLI 参数与 HTTP 行为均与 Python 版逐字节对齐；`/engine_proxy` 回退按原版保留。
+
+## 内嵌 Web WASM 引擎（无需 Node）
+
+原版 Web WASM 引擎 `ysp-engine.js`（约 1.3MB，内嵌 KEYGEN / TICKET 两个 WASM 模块）已
+1:1 重写进 Rust（`src/web_engine.rs`）：
+
+- 两个 WASM 二进制经 `include_bytes!` 内嵌（`wasm/keygen.wasm`、`wasm/ticket.wasm`），
+  运行时由 **wasmtime** 执行，JS 胶水逻辑（heap / malloc / wbindgen 桥接）全部以 Rust 重写；
+- 密钥与票据生成（rnd / yspsdksign / yspticket / cKey）输出与 Node 原版逐字节一致
+  （ticket 尾部为微秒时间戳，按设计每次不同）；
+- 引擎 HTTP 服务（`/health`、`/all.m3u`、`/segment`、`/live/{slug}.m3u8`、
+  `/{slug}.m3u8`、`/replay-segment.ts` 网关代理）在同一进程内以 axum 提供，
+  端口仍为 `--engine-port`（默认 8787）；
+- 不再查找 `ysp-engine.js`，也不再要求系统安装 Node.js。
 
 ## 与 Python 版对比
 
 | 维度 | Python + Node | Rust |
 |---|---|---|
-| 进程 | Python + Node 双进程 | 1（伴生引擎仍按原版自动拉起） |
+| 进程 | Python + Node 双进程 | 1（Web WASM 引擎已内嵌，无需 Node） |
 | 并发 | ThreadingHTTPServer 每请求一线程 | tokio 异步 |
 | 手写密码学 | 纯 Python AES-GCM/RSA-OAEP/TEA | `aes-gcm` / `rsa` / 自写 TEA（对拍对齐） |
 | 镜像 | python:3.12-alpine ~100MB | distroless 静态 ~10MB |
