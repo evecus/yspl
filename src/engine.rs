@@ -46,7 +46,7 @@ pub fn start_companion_engine(app: &Arc<AppState>) -> Option<EngineHandle> {
     // 与原 Node 版一致：最多等待 3s 确认端口就绪
     for _ in 0..30 {
         if is_port_listening(port) {
-            log(format!("[引擎] Web WASM 内嵌引擎 (wasmtime) 自动启动成功: 端口 {port}"), 0.0);
+            log(format!("[引擎] Web WASM 内嵌引擎 (wasmi) 自动启动成功: 端口 {port}"), 0.0);
             return Some(EngineHandle { stop: stop_tx });
         }
         std::thread::sleep(Duration::from_millis(100));

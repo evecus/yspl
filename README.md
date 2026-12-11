@@ -10,7 +10,7 @@ CLI 参数与 HTTP 行为均与 Python 版逐字节对齐；`/engine_proxy` 回�
 1:1 重写进 Rust（`src/web_engine.rs`）：
 
 - 两个 WASM 二进制经 `include_bytes!` 内嵌（`wasm/keygen.wasm`、`wasm/ticket.wasm`），
-  运行时由 **wasmtime** 执行，JS 胶水逻辑（heap / malloc / wbindgen 桥接）全部以 Rust 重写；
+  运行时由 **wasmi**（纯 Rust 解释器，无 JIT）执行，JS 胶水逻辑（heap / malloc / wbindgen 桥接）全部以 Rust 重写；
 - 密钥与票据生成（rnd / yspsdksign / yspticket / cKey）输出与 Node 原版逐字节一致
   （ticket 尾部为微秒时间戳，按设计每次不同）；
 - 引擎 HTTP 服务（`/health`、`/all.m3u`、`/segment`、`/live/{slug}.m3u8`、
@@ -34,6 +34,8 @@ CLI 参数与 HTTP 行为均与 Python 版逐字节对齐；`/engine_proxy` 回�
 cargo build --release
 ./target/release/yspl 8767 --data-dir ./data
 # 参数与 Python 版一致：PORT（位置参数）、--bind、--data-dir、--cache-mb、--no-4k、--engine-port 等
+# 4K/8K 高码率默认关闭（全频道 1080p）；需要时加 --enable-4k（或 YSP_ENABLE_4K=1）
+# --only-4k 表示仅 4K/8K 频道走设备协议（隐含启用）；--no-4k 始终优先
 ```
 
 Docker：

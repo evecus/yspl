@@ -37,6 +37,11 @@ pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 pub const REFRESH_INTERVAL: f64 = 5.0;
 pub const IDLE_TIMEOUT: f64 = 120.0;
+/// 刷新成功时间超过该值（秒）仍有客户端在请求，则由请求路径主动前台刷新，
+/// 不再干等后台线程恢复或 IDLE_TIMEOUT 清缓存（之前最长会给播放器返回约 2 分钟没有新分片的旧列表）。
+pub const SOFT_STALE_SEC: f64 = 20.0;
+/// 前台强刷之间的最小间隔，避免上游故障时被播放器的轮询打爆。
+pub const SOFT_REFRESH_MIN_GAP: f64 = 8.0;
 pub const LINK_IDLE_TIMEOUT: f64 = 15.0;
 pub const WINDOW: i64 = 300;
 pub const MAX_SEGS: usize = 120;

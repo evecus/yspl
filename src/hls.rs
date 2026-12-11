@@ -1052,12 +1052,20 @@ pub async fn ensure_channel(app: &Arc<AppState>, ch: &SharedChannel) {
                 c.last_pdt.clear();
                 c.bk_playlist.clear();
             }
-            if cache_stale || thread_dead {
+            // 列表已 SOFT_STALE_SEC 没更新、却仍有客户端在拉：主动前台强刷（不清缓存）
+            let soft_stale = !cache_stale
+                && c.last_ok > 0.0
+                && now - c.last_ok > SOFT_STALE_SEC
+                && now - c.last_soft_refresh > SOFT_REFRESH_MIN_GAP;
+            if soft_stale {
+                c.last_soft_refresh = now;
+            }
+            if cache_stale || thread_dead || soft_stale {
                 c.starting = true;
             } else {
                 return;
             }
-            (cache_stale, thread_dead, false, c.slug.clone())
+            (cache_stale || soft_stale, thread_dead, false, c.slug.clone())
         }
     };
     if wait_only {

@@ -353,31 +353,32 @@ async fn proxy_ts(app: &Arc<AppState>, range_header: Option<String>, full_path: 
     }
     let mut headers = playback_request_headers(&playback_headers, Some(&extra_pairs));
     headers.push(("Host".into(), host_header_val));
-    let raw = hls::client().raw_client();
-    let response = raw
-        .get(&real_url)
-        .headers(to_header_map(&headers))
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await;
-    let resp = match response {
-        Ok(r) => r,
-        Err(e) => return text_response(502, &format!("Upstream CDN error: {e}\n"), head_only),
+    // 取分片：连接失败 / 响应体中途断开 / 长度不符都算失败，重试一次，仍失败则返回 502。
+    // （旧实现把“响应体读取失败”吞成 200 + 空内容，播放器会收到一个空分片，表现为黑屏/卡死。）
+    let mut last_err = String::new();
+    let mut fetched = None;
+    for attempt in 0..2 {
+        match fetch_ts_once(&real_url, &headers, head_only).await {
+            Ok(v) => {
+                fetched = Some(v);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
+    }
+    let Some((status, pass, body_bytes)) = fetched else {
+        log(format!("[proxy.ts] 分片取回失败: {last_err}"), 5.0);
+        return text_response(502, &format!("Upstream CDN error: {last_err}\n"), head_only);
     };
-    let status = resp.status().as_u16();
-    let pass: Vec<(String, String)> = resp
-        .headers()
-        .iter()
-        .filter(|(k, _)| {
-            matches!(k.as_str(), "content-type" | "content-range" | "accept-ranges" | "content-length" | "location")
-        })
-        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
-        .collect();
     let expected_len = pass.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok());
     let is_oversized = expected_len.map(|n| n > TS_MAX_BYTES).unwrap_or(false);
-    let body_bytes = if head_only { Vec::new() } else { resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default() };
     if status == 200 && range_header.is_none() && !is_oversized && !body_bytes.is_empty()
         && expected_len.map(|n| n == body_bytes.len()).unwrap_or(true) && body_bytes.len() <= TS_MAX_BYTES {
             app.ts_cache.set(&real_url, body_bytes.clone(), pass.clone());
@@ -397,6 +398,50 @@ async fn proxy_ts(app: &Arc<AppState>, range_header: Option<String>, full_path: 
     }
     builder.body(if head_only { Body::empty() } else { Body::from(body_bytes) })
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// 向上游取一次分片，返回 `(状态码, 透传响应头, 响应体)`。
+async fn fetch_ts_once(
+    real_url: &str,
+    headers: &[(String, String)],
+    head_only: bool,
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>), String> {
+    let resp = hls::client()
+        .raw_client()
+        .get(real_url)
+        .headers(to_header_map(headers))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let pass: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter(|(k, _)| {
+            matches!(k.as_str(), "content-type" | "content-range" | "accept-ranges" | "content-length" | "location")
+        })
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
+        .collect();
+    if head_only {
+        return Ok((status, pass, Vec::new()));
+    }
+    let encoded = resp.headers().contains_key("content-encoding");
+    let body = resp.bytes().await.map_err(|e| format!("body: {e}"))?.to_vec();
+    if (200..300).contains(&status) && !encoded {
+        let expected = pass
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.parse::<usize>().ok());
+        if let Some(n) = expected {
+            if n != body.len() {
+                return Err(format!("body truncated: {} of {n} bytes", body.len()));
+            }
+        } else if body.is_empty() && status == 200 {
+            return Err("empty body".to_string());
+        }
+    }
+    Ok((status, pass, body))
 }
 
 fn to_header_map(headers: &[(String, String)]) -> reqwest::header::HeaderMap {
@@ -608,4 +653,64 @@ fn record_high_failure(r: &Arc<crate::resolver::Resolver>, canonical: &str, e: &
         "[{canonical}] 高码率播放暂时受限 ({})，平滑回退 1080p (冷却 {cd_sec}s)",
         e.message().trim()
     ), 5.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 本地模拟上游：`plan` 里逐个连接依次执行；true=完整返回，false=声明 1000 字节却只发 100 就断开。
+    async fn mock_upstream(plan: Vec<bool>) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        tokio::spawn(async move {
+            let mut i = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let ok = *plan.get(i).unwrap_or(&false);
+                i += 1;
+                h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n").await;
+                    let n = if ok { 1000 } else { 100 };
+                    let _ = sock.write_all(&vec![0x47u8; n]).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    fn test_app() -> Arc<AppState> {
+        use clap::Parser;
+        Arc::new(AppState::new(crate::Cli::parse_from(["yspl", "--data-dir", &std::env::temp_dir().join("yspl-srv-test").to_string_lossy()])))
+    }
+
+    fn ts_path(port: u16) -> String {
+        let url = format!("http://127.0.0.1:{port}/seg.ts");
+        format!("/proxy.ts?={}", crate::util::b64_urlsafe_nopad_encode(url.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn truncated_segment_is_not_served_as_empty_200() {
+        let (port, hits) = mock_upstream(vec![false, false]).await;
+        let r = proxy_ts(&test_app(), None, &ts_path(port), false).await;
+        assert_eq!(r.status(), 502, "中途断开应返回 502，而不是 200 + 空/残缺内容");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2, "应重试一次");
+    }
+
+    #[tokio::test]
+    async fn truncated_segment_recovers_on_retry() {
+        let (port, _) = mock_upstream(vec![false, true]).await;
+        let r = proxy_ts(&test_app(), None, &ts_path(port), false).await;
+        assert_eq!(r.status(), 200);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(body.len(), 1000);
+    }
 }

@@ -17,7 +17,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_target(false)
         .init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // 4K 默认关闭：仅当显式 --enable-4k / --only-4k / YSP_ONLY_4K_DEVICE 时启用；--no-4k 始终优先
+    let want_4k = cli.enable_4k || cli.only_4k || yspl::constants::env_only_4k();
+    cli.no_4k = cli.no_4k || !want_4k;
     let app = Arc::new(AppState::new(cli.clone()));
 
     let data_dir = app.data_dir.clone();
@@ -48,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log(format!(
         "[系统] 高码率模式: {}",
         if cli.no_4k {
-            "已禁用 (--no-4k)，全频道走 1080p JCE/bkliveinfo".to_string()
+            "已禁用（默认；加 --enable-4k 启用），全频道走 1080p JCE/bkliveinfo".to_string()
         } else if cli.only_4k || yspl::constants::env_only_4k() {
             "仅 4K/8K 频道走设备协议 (其余走 1080p JCE/bkliveinfo)".to_string()
         } else {

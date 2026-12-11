@@ -26,6 +26,13 @@ pub struct Cli {
     #[arg(long, default_value_t = 200)]
     pub cache_mb: i64,
 
+    /// 启用高码率(4K/8K)设备协议。默认关闭：全部频道走 1080p JCE/bkliveinfo，
+    /// 不会建立设备会话，也不会在换台后自动升码率。
+    /// 指定 `--enable-4k`（或环境变量 YSP_ENABLE_4K=1），或 `--only-4k` 时才启用。
+    #[arg(long, env = "YSP_ENABLE_4K")]
+    pub enable_4k: bool,
+
+    /// 强制禁用高码率（优先级高于 --enable-4k）。
     #[arg(long)]
     pub no_4k: bool,
 
@@ -440,6 +447,8 @@ pub struct Channel {
     pub last_built_source: String,
     pub last_m3u8_source: String,
     pub thread_alive: bool,
+    /// 最近一次“列表过旧→前台强刷”的时间
+    pub last_soft_refresh: f64,
     /// Python 20261125：跨源切换时间轴
     pub timeline: crate::timeline::LiveTimeline,
 }
@@ -459,7 +468,7 @@ impl Channel {
             bk_urls: Vec::new(), bk_urls_time: 0.0,
             bk_playlist: String::new(), starting: false, last_built_playlist: String::new(),
             last_built_time: 0.0, last_built_source: mode.clone(),
-            last_m3u8_source: String::new(), thread_alive: false,
+            last_m3u8_source: String::new(), thread_alive: false, last_soft_refresh: 0.0,
             timeline: crate::timeline::LiveTimeline::default(),
         }
     }
